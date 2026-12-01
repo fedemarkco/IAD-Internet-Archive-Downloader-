@@ -4,6 +4,7 @@ from PyQt5.QtGui import *
 from operator import itemgetter
 from threading import Thread
 from queue import Queue, Empty
+from collections import deque
 
 import urllib.parse
 from html import unescape
@@ -40,6 +41,8 @@ class ArchiveOrg(QObject):
   search_error = pyqtSignal(str)
   _ql = pyqtSignal(list)
   _size = pyqtSignal(Queue)
+  size_ready = pyqtSignal(object)
+  size_progress = pyqtSignal(int, int)
 
   def __init__(self, user=None, password=None, url=None, cookies=None, search_results=None, parent=None):
     super(ArchiveOrg, self).__init__(parent)
@@ -88,6 +91,9 @@ class ArchiveOrg(QObject):
   def get_file_size(self):
     q = self.search_results
     out = Queue()
+    self.size_total = q.qsize()
+    self.size_done = 0
+    self.size_lock = threading.Lock()
     num_threads = min(self.total_threads, q.qsize())
     workers = [
       Thread(target=self.get_file_size_worker, args=(q, out))
@@ -107,16 +113,34 @@ class ArchiveOrg(QObject):
       if self.search_cancelled.is_set():
         break
       try:
-        with requests.get(
-          u[2],
-          cookies=self.cookies,
-          stream=True,
-          headers=self.user_agent,
-          timeout=(10, 60)
-        ) as response:
-          response.raise_for_status()
-          length = response.headers.get("Content-Length")
-          return (u[0], u[1], u[2], int(length) if length is not None else None, u[3])
+        size = None
+        try:
+          with requests.head(
+            u[2], cookies=self.cookies, headers=self.user_agent,
+            allow_redirects=True, timeout=(10, 60)
+          ) as response:
+            response.raise_for_status()
+            length = response.headers.get("Content-Length", "")
+            if length.isdigit() and int(length) > 0:
+              size = int(length)
+        except requests.RequestException:
+          pass
+        if size is None and not self.search_cancelled.is_set():
+          headers = {**self.user_agent, "Range": "bytes=0-0", "Accept-Encoding": "identity"}
+          with requests.get(
+            u[2], cookies=self.cookies, stream=True, headers=headers, timeout=(10, 60)
+          ) as response:
+            response.raise_for_status()
+            if response.status_code == 206:
+              match = re.fullmatch(r"bytes 0-0/(\d+)", response.headers.get("Content-Range", ""))
+              if match:
+                size = int(match.group(1))
+            elif response.status_code == 200:
+              length = response.headers.get("Content-Length", "")
+              if length.isdigit() and int(length) > 0:
+                size = int(length)
+        if size is not None:
+          return (u[0], u[1], u[2], size, u[3])
 
       except requests.HTTPError as error:
         if error.response.status_code not in (429, 500, 502, 503, 504):
@@ -142,12 +166,16 @@ class ArchiveOrg(QObject):
 
         if result[3] is not None:
           out.put(result)
+          self.size_ready.emit(result)
 
       except Exception:
         pass
 
       finally:
         q.task_done()
+        with self.size_lock:
+          self.size_done += 1
+          self.size_progress.emit(self.size_done, self.size_total)
 
   def directory_links(self, markup):
     links = re.findall(r'<tr.*?>\s+<td><a\shref="(.*?)">(.*?)<\/a>', markup)
@@ -174,37 +202,25 @@ class ArchiveOrg(QObject):
   def get_directory_recursive(self, search_results, cookies, url_temp='', folders=''):
     if self.search_cancelled.is_set():
       return
-    source = requests.get(url_temp, cookies=cookies, headers=self.user_agent, timeout=(10, 30))
-    source.raise_for_status()
-    if self.directory_initialized == 0:
-      self.directory_initialized = 1
-      search_temp = []
-      for m in search_results:
-        if m[1][-1] != "/":
-          if url_temp[-1] != "/":
-            url_temp += "/"
-          self.file_list.append((url_temp+m[0], '', m[1], cookies))
-        else:
-          search_temp.append(m)
-      search_results = search_temp
-    else:
-      search_results = self.directory_links(source.text)
-
-    for d in range(len(search_results)):
-      if "to parent directory" in search_results[d][1]:
+    base_url = url_temp.rstrip("/") + "/"
+    for href, name in search_results:
+      if self.search_cancelled.is_set():
+        return
+      if href.startswith("../") or "to parent directory" in name.casefold():
         continue
-      u = search_results[d][0] #url
-      f = search_results[d][1] #filename
-      if url_temp[-1] != "/":
-        url_temp += "/"
-      if f[-1] == "/":
-        self.get_directory_recursive(search_results, cookies, url_temp+u, folders + f[:-1] + '\\')
+      url = urllib.parse.urljoin(base_url, href)
+      if name.endswith("/"):
+        source = requests.get(url, cookies=cookies, headers=self.user_agent, timeout=(10, 30))
+        source.raise_for_status()
+        self.get_directory_recursive(
+          self.directory_links(source.text), cookies, url,
+          folders + urllib.parse.unquote(name.rstrip("/")) + os.sep,
+        )
       else:
-        files = [href for href, _ in search_results[1:]]
-        for f in files:
-          if (url_temp+f, folders, f, cookies) in self.file_list:
-            continue
-          self.file_list.append((url_temp+f, folders, f, cookies))
+        entry = (url, folders, name, cookies)
+        if entry not in self.file_list:
+          self.file_list.append(entry)
+
 
 class FragmentPaused(Exception):
   pass
@@ -831,6 +847,10 @@ class ChecklistDialog(QDialog):
     self.search_input.setFixedHeight(45)
     self.search_input.textChanged.connect(self.filter_items)
     root.addWidget(self.search_input)
+    self.filter_summary = QLabel()
+    self.filter_summary.setStyleSheet("color: #b9d8f5; font-size: 14px;")
+    self.filter_summary.setWordWrap(True)
+    root.addWidget(self.filter_summary)
 
     self.model = QStandardItemModel(self)
     self.list_view = QListView()
@@ -899,14 +919,28 @@ class ChecklistDialog(QDialog):
     self.update_counter()
 
   def update_counter(self, item=None):
-    count = sum(self.model.item(i).checkState() == Qt.Checked for i in range(self.model.rowCount()))
-    self.counter.setText(f"{count} / {self.model.rowCount()} selected")
-    self.ok_button.setEnabled(count > 0)
+    total = self.model.rowCount()
+    visible = sum(not self.list_view.isRowHidden(i) for i in range(total))
+    selected = [i for i in range(total) if self.model.item(i).checkState() == Qt.Checked]
+    hidden_selected = sum(self.list_view.isRowHidden(i) for i in selected)
+    filtered = bool(self.search_input.text().strip())
+    self.counter.setText(f"{len(selected)} selected")
+    summary = f"{visible} matching · {total} total" if filtered else f"{total} files"
+    if hidden_selected:
+      summary += f" · {hidden_selected} selected outside this filter"
+    self.filter_summary.setText(summary)
+    self.select_button.setText("Select filtered" if filtered else "Select all")
+    self.unselect_button.setText("Deselect filtered" if filtered else "Deselect all")
+    self.select_button.setEnabled(visible > 0)
+    self.unselect_button.setEnabled(visible > 0)
+    self.ok_button.setText(f"Add selected ({len(selected)})")
+    self.ok_button.setEnabled(bool(selected))
 
   def filter_items(self, text):
     term = text.casefold().strip()
     for i in range(self.model.rowCount()):
       self.list_view.setRowHidden(i, bool(term) and term not in self.model.item(i).text().casefold())
+    self.update_counter()
 
   def on_accepted(self):
     self.choices = [self.list_files[i] for i in range(self.model.rowCount())
@@ -918,7 +952,7 @@ class ChecklistDialog(QDialog):
     try:
       for row in range(self.model.rowCount()):
         item = self.model.item(row)
-        if item is not None:
+        if item is not None and not self.list_view.isRowHidden(row):
           item.setData(Qt.Checked if checked else Qt.Unchecked, Qt.CheckStateRole)
     finally:
       self.model.blockSignals(previous_state)
@@ -1182,6 +1216,7 @@ class Main(QDialog):
     self.count = 0
     self.finished = False
     self.download_stats = {}
+    self.remaining_samples = deque()
     self.download_sizes = {}
     self.download_size_bytes = {}
     self.destination_path = ""
@@ -1608,6 +1643,7 @@ class Main(QDialog):
     self.download_sizes.clear()
     self.download_size_bytes.clear()
     self.download_stats.clear()
+    self.remaining_samples.clear()
     self.count = 0
     self.table_widget.setRowCount(0)
     for index, info in enumerate(remaining):
@@ -1623,7 +1659,6 @@ class Main(QDialog):
     transferring = [item for item in self.download_stats.values()
                     if item["status"] in ("Downloading", "Pausing…")]
     speed = sum(item["speed"] for item in transferring)
-    remaining_values = [item["remaining"] for item in transferring if item["remaining"] is not None]
     downloader = getattr(self, "_downloader", None)
     if downloader and downloader.isRunning() and not self.closing_for_shutdown:
       paused, runnable, draining = downloader.pause_summary()
@@ -1635,7 +1670,6 @@ class Main(QDialog):
         activity = "Downloading"
       self.set_activity(activity)
     self.speed_value.setText(self.get_size_format(speed) + "/s")
-    self.remaining_value.setText(self.format_time(max(remaining_values)) if remaining_values else "--:--:--")
     self.file_count_label.setText(f"{len(self.info_files)} files · {self.get_size_format(sum(self.download_size_bytes.values()))}")
     total = sum(self.download_size_bytes.values())
     completed = sum(self.download_size_bytes.get(i, 0) for i in range(len(self.info_files))
@@ -1645,6 +1679,26 @@ class Main(QDialog):
                   if i < len(self.info_files) and self.table_widget.item(i, 2)
                   and self.table_widget.item(i, 2).text() != "Completed")
     current = min(total, completed + partial)
+    now = time.perf_counter()
+    samples = self.remaining_samples
+    if samples and current < samples[-1][1]:
+      samples.clear()
+    all_completed = bool(self.info_files) and self.count == len(self.info_files)
+    remaining_text = "--:--:--"
+    if all_completed:
+      remaining_text = "00:00:00"
+      samples.clear()
+    elif transferring:
+      samples.append((now, current))
+      while len(samples) > 2 and samples[1][0] <= now - 10:
+        samples.popleft()
+      elapsed = now - samples[0][0]
+      received = current - samples[0][1]
+      if elapsed >= 0.5 and received > 0 and current < total:
+        remaining_text = self.format_time(math.ceil((total - current) * elapsed / received))
+    else:
+      samples.clear()
+    self.remaining_value.setText(remaining_text)
     self.downloaded_value.setText(self.get_size_format(current))
     percent = int(current * 100 / total) if total else 0
     self.overall_bar.setValue(percent)
@@ -1818,6 +1872,9 @@ class Main(QDialog):
     self._archive_org = worker
     thread = QThread(self)
     worker.moveToThread(thread)
+    if method == "get_file_size":
+      worker.size_ready.connect(self.show_loaded_file)
+      worker.size_progress.connect(self.show_loading_progress)
     result = getattr(worker, signal)
     result.connect(callback)
     result.connect(thread.quit)
@@ -1854,6 +1911,7 @@ class Main(QDialog):
   def search_step_2(self, ql):
     if self.closing_for_shutdown:
       return
+    self.select_clean()
     q = Queue()
     for index, (url, destination, filename, _) in enumerate(ql):
       q.put((filename, destination, url, index))
@@ -1861,6 +1919,23 @@ class Main(QDialog):
       ArchiveOrg(None, None, None, self.cookies, q),
       "get_file_size", "_size", self.search_step_3,
     )
+
+  @pyqtSlot(object)
+  def show_loaded_file(self, result):
+    if self.closing_for_shutdown:
+      return
+    index = len(self.info_files)
+    size_text = self.get_size_format(result[3])
+    self.download_sizes[index] = size_text
+    self.download_size_bytes[index] = result[3]
+    self.info_files.append((*result[:4], index))
+    self.add_row_table(result[0], size_text, index)
+    self.update_dashboard()
+
+  @pyqtSlot(int, int)
+  def show_loading_progress(self, done, total):
+    if not self.closing_for_shutdown:
+      self.set_activity(f"Loading files · {done} / {total}")
 
   def refresh_progress_bar(self, *args):
     pass
@@ -1874,6 +1949,7 @@ class Main(QDialog):
     self.download_sizes.clear()
     self.download_size_bytes.clear()
     self.download_stats.clear()
+    self.remaining_samples.clear()
     self.count = 0
     while not out.empty():
       res = out.get()
@@ -1927,6 +2003,8 @@ class Main(QDialog):
     self.count = 0
     self.finished = True
     self.set_concurrent_files_enabled(False)
+    self.remaining_samples.clear()
+    self.remaining_samples.append((time.perf_counter(), 0))
     self._downloader.start()
 
   def set_concurrent_files_enabled(self, enabled):
@@ -1952,6 +2030,7 @@ class Main(QDialog):
   def zero_progress(self):
     self.count = 0
     self.download_stats.clear()
+    self.remaining_samples.clear()
     for index in range(len(self.info_files)):
       if self.table_widget.item(index, 2):
         self.set_status_text(index, "Queued")
@@ -1975,6 +2054,7 @@ class Main(QDialog):
       return
     self.info_files.clear()
     self.download_stats.clear()
+    self.remaining_samples.clear()
     self.download_sizes.clear()
     self.download_size_bytes.clear()
     self.count = 0
